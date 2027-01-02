@@ -37,6 +37,7 @@ export interface AreaTargeting {
 
 export interface CastingStatus {
   sequence: number
+  skill: number
   skillName: string
   duration: number
 }
@@ -108,7 +109,6 @@ function App() {
         selectedMonster={selectedMonster}
         casting={casting}
         areaTargeting={areaTargeting}
-        areaCastSequence={combatCommand?.targetPosition ? combatCommand.sequence : null}
         onSkillUse={handleSkillUse}
         onCancelAreaTargeting={cancelAreaTargeting}
         onMonsterDeselect={() => setSelectedMonster(null)}

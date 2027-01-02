@@ -24,6 +24,7 @@ interface SkillTreePanelProps {
   characterLevel: number
   onClose: () => void
   onAssignSkill: (skill: SkillBarAssignment) => void
+  onSkillDragChange: (skill: SkillBarAssignment | null) => void
 }
 
 export interface SkillBarAssignment {
@@ -207,7 +208,7 @@ const initialLevels = [...allSkillNodes, ...passiveNodes, ...masteryNodes].reduc
   return result
 }, {})
 
-export default function SkillTreePanel({ open, characterLevel, onClose, onAssignSkill }: SkillTreePanelProps) {
+export default function SkillTreePanel({ open, characterLevel, onClose, onAssignSkill, onSkillDragChange }: SkillTreePanelProps) {
   const startingPoints = Math.max(1, Math.floor(characterLevel / 6))
   const [activeCategory, setActiveCategory] = useState<SkillCategory>('Attack')
   const [activeMode, setActiveMode] = useState<(typeof modes)[number]>('Skill Tree')
@@ -215,6 +216,7 @@ export default function SkillTreePanel({ open, characterLevel, onClose, onAssign
   const [skillPoints, setSkillPoints] = useState(startingPoints)
   const [levels, setLevels] = useState<Record<string, number>>(initialLevels)
   const [applied, setApplied] = useState(false)
+  const [isDraggingSkill, setIsDraggingSkill] = useState(false)
   const currentNodes = modeSkills[activeMode]
   const selectedSkill = currentNodes.find((node) => node.id === selectedId) ?? currentNodes[0]
   const selectedLevel = levels[selectedSkill.id] ?? 0
@@ -238,7 +240,7 @@ export default function SkillTreePanel({ open, characterLevel, onClose, onAssign
   }
 
   return (
-    <div className={`skill-tree-overlay${open ? ' is-open' : ''}`} aria-hidden={!open}>
+    <div className={`skill-tree-overlay${open ? ' is-open' : ''}${isDraggingSkill ? ' is-dragging' : ''}`} aria-hidden={!open}>
       <button className="skill-tree-backdrop" type="button" aria-label="Close skills" onClick={onClose} tabIndex={open ? 0 : -1} />
       <section className="skill-tree-panel" role="dialog" aria-modal="true" aria-label="Skills" aria-hidden={!open}>
         <header className="skill-tree-header">
@@ -320,15 +322,31 @@ export default function SkillTreePanel({ open, characterLevel, onClose, onAssign
               {currentNodes.map((node) => {
                 const level = levels[node.id] ?? 0
                 const isSelected = selectedSkill.id === node.id
+                const canDrag = activeMode === 'Skill Tree'
+                  && !node.locked
+                  && level > 0
+                  && combatSkills.some((skill) => skill.sprite === node.sprite)
                 return (
                   <button
                     type="button"
                     key={node.id}
                     className={`skill-tree-node${isSelected ? ' selected' : ''}${node.category !== activeCategory ? ' dimmed' : ''}${node.locked ? ' locked' : ''}`}
                     style={{ left: `${node.x}%`, top: `${node.y}%` }}
+                    draggable={canDrag}
                     aria-label={`${node.name}, ${node.locked ? 'locked' : `level ${level} of ${node.maxLevel}`}`}
                     aria-pressed={isSelected}
                     onClick={() => setSelectedId(node.id)}
+                    onDragStart={(event) => {
+                      const assignment = { sprite: node.sprite, name: node.name, icon: node.icon }
+                      event.dataTransfer.effectAllowed = 'copy'
+                      event.dataTransfer.setData('text/plain', node.id)
+                      setIsDraggingSkill(true)
+                      onSkillDragChange(assignment)
+                    }}
+                    onDragEnd={() => {
+                      setIsDraggingSkill(false)
+                      onSkillDragChange(null)
+                    }}
                   >
                     <span className="skill-node-art">
                       <span className={`skill-icon skill-node-icon skill-${node.sprite}`}>{node.icon}</span>

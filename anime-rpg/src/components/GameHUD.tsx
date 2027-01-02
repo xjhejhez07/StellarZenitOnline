@@ -3,6 +3,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type DragEvent,
   type FormEvent,
 } from "react";
 import type { AreaTargeting, CastingStatus, MonsterStatus, PlayerStatus } from "../App";
@@ -16,7 +17,6 @@ interface GameHUDProps {
   selectedMonster: MonsterStatus | null;
   casting: CastingStatus | null;
   areaTargeting: AreaTargeting | null;
-  areaCastSequence: number | null;
   onSkillUse: (skill: number, skillName: string) => boolean;
   onCancelAreaTargeting: () => void;
   onMonsterDeselect: () => void;
@@ -32,11 +32,18 @@ interface SkillBarAbility {
   targeting?: "area";
 }
 
+type SkillBarName = "primary" | "secondary";
+type SkillBarSlots = (SkillBarAbility | null)[];
+
+interface SkillBarSlotDrag {
+  bar: SkillBarName;
+  slotIndex: number;
+}
+
 const skills = [
   ...combatSkills,
   { key: "8", icon: "➤", name: "Quick Item", sprite: 8, cooldown: 0 },
 ];
-const initialSkillBar: SkillBarAbility[] = combatSkills.map((skill) => ({ ...skill }));
 
 const quickSkills = [
   { key: "f1", skill: 1 },
@@ -47,6 +54,12 @@ const quickSkills = [
   { key: "f6", skill: 6 },
   { key: "V", skill: 7 },
   { key: "T", skill: 8 },
+];
+
+const initialSkillBar: SkillBarSlots = combatSkills.map((skill) => ({ ...skill }));
+const initialSecondarySkillBar: SkillBarSlots = [
+  ...combatSkills.map((skill) => ({ ...skill })),
+  { ...skills[7] },
 ];
 
 const utilities = [
@@ -121,15 +134,16 @@ export default function GameHUD({
   selectedMonster,
   casting,
   areaTargeting,
-  areaCastSequence,
   onSkillUse,
   onCancelAreaTargeting,
   onMonsterDeselect,
   onMenuToggle,
 }: GameHUDProps) {
   const [skillBar, setSkillBar] = useState(initialSkillBar);
+  const [secondarySkillBar, setSecondarySkillBar] = useState(initialSecondarySkillBar);
   const [assigningSkill, setAssigningSkill] = useState<SkillBarAssignment | null>(null);
-  const pendingAreaSkill = useRef<SkillBarAbility | null>(null);
+  const [draggingSkill, setDraggingSkill] = useState<SkillBarAssignment | null>(null);
+  const [draggingSkillBarSlot, setDraggingSkillBarSlot] = useState<SkillBarSlotDrag | null>(null);
   const cooldownEndsAt = useRef<Record<number, number>>({});
   const [cooldownRemaining, setCooldownRemaining] = useState<
     Record<number, number>
@@ -169,37 +183,85 @@ export default function GameHUD({
         return;
 
       if (ability.targeting === "area") {
-        if (onSkillUse(ability.sprite, ability.name)) {
-          pendingAreaSkill.current = ability;
-        }
+        onSkillUse(ability.sprite, ability.name);
         return;
       }
       if (!onSkillUse(ability.sprite, ability.name)) return;
-      pendingAreaSkill.current = null;
-      startCooldown(ability);
     },
-    [casting, onSkillUse, startCooldown],
+    [casting, onSkillUse],
   );
 
   useEffect(() => {
-    if (areaCastSequence === null || !pendingAreaSkill.current) return;
-    startCooldown(pendingAreaSkill.current);
-    pendingAreaSkill.current = null;
-  }, [areaCastSequence, startCooldown]);
+    if (!casting) return;
+    const ability = combatSkills.find((skill) => skill.sprite === casting.skill);
+    if (ability) startCooldown(ability);
+  }, [casting, startCooldown]);
 
   const cancelTargeting = useCallback(() => {
-    pendingAreaSkill.current = null;
     onCancelAreaTargeting();
   }, [onCancelAreaTargeting]);
 
-  const assignSkillToSlot = (slotIndex: number) => {
-    if (!assigningSkill) return;
-    const ability = combatSkills.find((skill) => skill.sprite === assigningSkill.sprite);
+  const getSkillBar = (bar: SkillBarName) => bar === "primary" ? skillBar : secondarySkillBar;
+  const updateSkillBar = (bar: SkillBarName, update: (current: SkillBarSlots) => SkillBarSlots) => {
+    if (bar === "primary") setSkillBar(update);
+    else setSecondarySkillBar(update);
+  };
+  const getSlotKey = (bar: SkillBarName, slotIndex: number) => (
+    bar === "primary" ? String(slotIndex + 1) : quickSkills[slotIndex].key
+  );
+  const draggedBarAbility = draggingSkillBarSlot
+    ? getSkillBar(draggingSkillBarSlot.bar)[draggingSkillBarSlot.slotIndex]
+    : null;
+
+  const assignSkillToSlot = (bar: SkillBarName, slotIndex: number, assignment: SkillBarAssignment) => {
+    const ability = combatSkills.find((skill) => skill.sprite === assignment.sprite);
     if (!ability) return;
-    setSkillBar((current) => current.map((skill, index) => index === slotIndex
-      ? { ...skill, ...assigningSkill, cooldown: ability.cooldown }
+    updateSkillBar(bar, (current) => current.map((skill, index) => index === slotIndex
+      ? { ...ability, ...assignment, key: getSlotKey(bar, index), cooldown: ability.cooldown }
       : skill));
     setAssigningSkill(null);
+  };
+
+  const handleSkillDrop = (event: DragEvent<HTMLButtonElement>, targetBar: SkillBarName, targetIndex: number) => {
+    const source = draggingSkillBarSlot;
+    if (!draggingSkill && !source) return;
+    event.preventDefault();
+    if (draggingSkill) {
+      assignSkillToSlot(targetBar, targetIndex, draggingSkill);
+      return;
+    }
+    if (!source) return;
+
+    const sourceAbility = getSkillBar(source.bar)[source.slotIndex];
+    if (!sourceAbility) return;
+    if (source.bar !== targetBar) {
+      updateSkillBar(targetBar, (current) => current.map((ability, index) => index === targetIndex
+        ? { ...sourceAbility, key: getSlotKey(targetBar, index) }
+        : ability));
+      setDraggingSkillBarSlot(null);
+      return;
+    }
+    if (source.slotIndex === targetIndex) return;
+
+    updateSkillBar(targetBar, (current) => current.map((ability, index) => {
+      if (index === source.slotIndex) {
+        const movedAbility = current[targetIndex];
+        return movedAbility ? { ...movedAbility, key: getSlotKey(targetBar, index) } : null;
+      }
+      if (index === targetIndex) {
+        return { ...sourceAbility, key: getSlotKey(targetBar, index) };
+      }
+      return ability;
+    }));
+    setDraggingSkillBarSlot(null);
+  };
+
+  const handleSkillRemovalDrop = (event: DragEvent<HTMLButtonElement>) => {
+    if (!draggingSkillBarSlot) return;
+    event.preventDefault();
+    updateSkillBar(draggingSkillBarSlot.bar, (current) => current.map((ability, index) =>
+      index === draggingSkillBarSlot.slotIndex ? null : ability));
+    setDraggingSkillBarSlot(null);
   };
 
   useEffect(() => {
@@ -253,15 +315,13 @@ export default function GameHUD({
       if (assigningSkill || casting) return;
 
       const numberedSkill = skillBar.find(
-        ({ key }) => event.code === `Digit${key}`,
+        (ability) => ability?.key && event.code === `Digit${ability.key}`,
       );
       const shortcutSkill = quickSkills.find(
-        ({ key }) => event.code === `Key${key}` && key !== "W",
+        ({ key }) => event.code === (key.startsWith("f") ? key.toUpperCase() : `Key${key}`),
       );
       const quickAbility = shortcutSkill
-        ? shortcutSkill.skill === 8
-          ? skills[7]
-          : skillBar[shortcutSkill.skill - 1]
+        ? secondarySkillBar[shortcutSkill.skill - 1] ?? undefined
         : undefined;
       const ability = numberedSkill ?? quickAbility;
       if (!ability || ability.sprite === 8) return;
@@ -272,7 +332,7 @@ export default function GameHUD({
 
     window.addEventListener("keydown", useSkillFromKey);
     return () => window.removeEventListener("keydown", useSkillFromKey);
-  }, [activateSkill, areaTargeting, assigningSkill, cancelTargeting, casting, skillBar]);
+  }, [activateSkill, areaTargeting, assigningSkill, cancelTargeting, casting, secondarySkillBar, skillBar]);
 
   const sendChat = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -486,7 +546,7 @@ export default function GameHUD({
         </form>
       </aside>
 
-      <nav className="skill-bar" aria-label="Abilities">
+      <nav className={`skill-bar${draggingSkill || draggingSkillBarSlot !== null ? " is-skill-dragging" : ""}`} aria-label="Abilities">
         <button
           type="button"
           className="potion-slot potion-left"
@@ -499,35 +559,59 @@ export default function GameHUD({
         <div className="skill-rows">
           <div className="skill-row skill-row-primary">
             {skillBar.map((ability, slotIndex) => {
-              const remaining = cooldownRemaining[ability.sprite] ?? 0;
+              const remaining = ability ? cooldownRemaining[ability.sprite] ?? 0 : 0;
               return (
                 <button
                   type="button"
                   key={slotIndex}
-                  className={assigningSkill ? "is-assignment-target" : undefined}
+                  className={`${assigningSkill ? "is-assignment-target " : ""}${draggingSkill || draggingSkillBarSlot ? "is-skill-drop-target " : ""}${remaining > 0 ? "is-cooling-down" : ""}` || undefined}
                   title={
                     casting
                       ? `Casting ${casting.skillName}`
                       : assigningSkill
                       ? `Replace slot ${slotIndex + 1} with ${assigningSkill.name}`
-                      : remaining > 0
+                      : !ability
+                        ? `Empty slot ${slotIndex + 1}`
+                        : remaining > 0
                         ? `${ability.name} ready in ${remaining}s`
                         : `${ability.name} (${ability.cooldown}s cooldown)`
                   }
-                  aria-label={casting
-                    ? `${ability.name}, unavailable while casting ${casting.skillName}`
-                    : assigningSkill
+                  aria-label={assigningSkill
                     ? `Replace slot ${slotIndex + 1} with ${assigningSkill.name}`
-                    : `${ability.name}, key ${slotIndex + 1}${remaining > 0 ? `, cooldown ${remaining} seconds` : ""}`}
-                  disabled={casting !== null || (remaining > 0 && !assigningSkill)}
-                  onClick={() => casting
-                    ? undefined
-                    : assigningSkill
-                    ? assignSkillToSlot(slotIndex)
-                    : activateSkill(ability)}
+                    : !ability
+                      ? `Empty skill slot ${slotIndex + 1}`
+                      : `${ability.name}, key ${slotIndex + 1}${casting ? `, unavailable while casting ${casting.skillName}` : remaining > 0 ? `, cooldown ${remaining} seconds` : ""}`}
+                  aria-disabled={casting !== null || (remaining > 0 && !assigningSkill)}
+                  disabled={casting !== null || (!ability && !assigningSkill && !draggingSkill && draggingSkillBarSlot === null)}
+                  draggable={Boolean(ability) && !assigningSkill && !draggingSkill}
+                  onDragStart={(event) => {
+                    if (!ability) return;
+                    event.dataTransfer.effectAllowed = "move";
+                    event.dataTransfer.setData("text/plain", `skill-bar-${slotIndex}`);
+                    setDraggingSkillBarSlot({ bar: "primary", slotIndex });
+                  }}
+                  onDragEnd={() => setDraggingSkillBarSlot(null)}
+                  onDragOver={(event) => {
+                    if (!draggingSkill && draggingSkillBarSlot === null) return;
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = draggingSkill || draggingSkillBarSlot?.bar !== "primary"
+                      ? "copy"
+                      : "move";
+                  }}
+                  onDrop={(event) => handleSkillDrop(event, "primary", slotIndex)}
+                  onClick={() => {
+                    if (casting) return;
+                    if (assigningSkill) {
+                      assignSkillToSlot("primary", slotIndex, assigningSkill);
+                    } else if (ability) {
+                      activateSkill(ability);
+                    }
+                  }}
                 >
-                  <span className={`skill-icon skill-${ability.sprite}`}>{ability.icon}</span>
-                  {remaining > 0 && (
+                  {ability
+                    ? <span className={`skill-icon skill-${ability.sprite}`}>{ability.icon}</span>
+                    : <span className="skill-empty-slot" aria-hidden="true">+</span>}
+                  {ability && remaining > 0 && (
                     <span className="skill-cooldown-overlay" aria-hidden="true">
                       {remaining}
                     </span>
@@ -539,29 +623,62 @@ export default function GameHUD({
           </div>
           <div className="skill-row skill-row-secondary">
             {quickSkills.map(({ key, skill }) => {
-              const ability = skill === 8 ? skills[7] : skillBar[skill - 1];
-              if (!ability) return null;
-              const remaining = cooldownRemaining[ability.sprite] ?? 0;
+              const slotIndex = skill - 1;
+              const ability = secondarySkillBar[slotIndex];
+              const remaining = ability ? cooldownRemaining[ability.sprite] ?? 0 : 0;
 
               return (
                 <button
                   type="button"
                   key={key}
+                  className={`${assigningSkill ? "is-assignment-target " : ""}${draggingSkill || draggingSkillBarSlot ? "is-skill-drop-target " : ""}${remaining > 0 ? "is-cooling-down" : ""}` || undefined}
                   title={
-                    remaining > 0
-                      ? `${ability.name} ready in ${remaining}s`
-                      : ability.cooldown
-                        ? `${ability.name} (${ability.cooldown}s cooldown)`
-                        : ability.name
+                    assigningSkill
+                      ? `Replace ${key} slot with ${assigningSkill.name}`
+                      : !ability
+                        ? `Empty slot ${key}`
+                        : remaining > 0
+                          ? `${ability.name} ready in ${remaining}s`
+                          : ability.cooldown
+                            ? `${ability.name} (${ability.cooldown}s cooldown)`
+                            : ability.name
                   }
-                  aria-label={`${ability.name}, key ${key}${remaining > 0 ? `, cooldown ${remaining} seconds` : ""}`}
-                  disabled={casting !== null || remaining > 0}
-                  onClick={() => activateSkill(ability)}
+                  aria-label={assigningSkill
+                    ? `Replace ${key} slot with ${assigningSkill.name}`
+                    : !ability
+                      ? `Empty skill slot ${key}`
+                      : `${ability.name}, key ${key}${casting ? `, unavailable while casting ${casting.skillName}` : remaining > 0 ? `, cooldown ${remaining} seconds` : ""}`}
+                  aria-disabled={casting !== null || (remaining > 0 && !assigningSkill)}
+                  disabled={casting !== null || (!ability && !assigningSkill && !draggingSkill && draggingSkillBarSlot === null)}
+                  draggable={Boolean(ability) && !assigningSkill && !draggingSkill}
+                  onDragStart={(event) => {
+                    if (!ability) return;
+                    event.dataTransfer.effectAllowed = "move";
+                    event.dataTransfer.setData("text/plain", `secondary-skill-bar-${slotIndex}`);
+                    setDraggingSkillBarSlot({ bar: "secondary", slotIndex });
+                  }}
+                  onDragEnd={() => setDraggingSkillBarSlot(null)}
+                  onDragOver={(event) => {
+                    if (!draggingSkill && draggingSkillBarSlot === null) return;
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = draggingSkill || draggingSkillBarSlot?.bar !== "secondary"
+                      ? "copy"
+                      : "move";
+                  }}
+                  onDrop={(event) => handleSkillDrop(event, "secondary", slotIndex)}
+                  onClick={() => {
+                    if (casting) return;
+                    if (assigningSkill) {
+                      assignSkillToSlot("secondary", slotIndex, assigningSkill);
+                    } else if (ability) {
+                      activateSkill(ability);
+                    }
+                  }}
                 >
-                  <span className={`skill-icon skill-${ability.sprite}`}>
-                    {ability.icon}
-                  </span>
-                  {remaining > 0 && (
+                  {ability
+                    ? <span className={`skill-icon skill-${ability.sprite}`}>{ability.icon}</span>
+                    : <span className="skill-empty-slot" aria-hidden="true">+</span>}
+                  {ability && remaining > 0 && (
                     <span className="skill-cooldown-overlay" aria-hidden="true">
                       {remaining}
                     </span>
@@ -581,6 +698,22 @@ export default function GameHUD({
           <span>+</span>
           <kbd>F2</kbd>
         </button>
+        {draggedBarAbility && (
+          <button
+            type="button"
+            className="skill-remove-drop-target"
+            aria-label={`Remove ${draggedBarAbility.name} from skill bar`}
+            title="Drop here to remove from skill bar"
+            onDragOver={(event) => {
+              event.preventDefault();
+              event.dataTransfer.dropEffect = "move";
+            }}
+            onDrop={handleSkillRemovalDrop}
+          >
+            <span aria-hidden="true">×</span>
+            <small>REMOVE</small>
+          </button>
+        )}
         <button
           type="button"
           className="auto-slot"
@@ -1065,6 +1198,7 @@ export default function GameHUD({
         open={skillPanelOpen}
         characterLevel={status.level}
         onClose={() => setSkillPanelOpen(false)}
+        onSkillDragChange={setDraggingSkill}
         onAssignSkill={(skill) => {
           setAssigningSkill(skill);
           setSkillPanelOpen(false);

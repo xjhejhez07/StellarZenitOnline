@@ -1002,11 +1002,59 @@
   transform: translateX(-50%);
 }
 
+.skill-bar.is-skill-dragging {
+  z-index: 31;
+}
+
 .skill-row > button.is-assignment-target {
   cursor: copy;
   border-color: #ffe58a;
   box-shadow: 0 0 12px rgba(255, 218, 106, 0.82), inset 0 0 0 1px rgba(255, 245, 189, 0.55);
   animation: skill-slot-pulse 1s ease-in-out infinite alternate;
+}
+
+.skill-row > button.is-skill-drop-target {
+  cursor: copy;
+  border-color: #9ceeff;
+  box-shadow: 0 0 12px rgba(87, 218, 255, 0.78), inset 0 0 0 1px rgba(205, 247, 255, 0.55);
+}
+
+.skill-row > button.is-cooling-down[aria-disabled="true"] {
+  cursor: grab;
+  filter: grayscale(0.45) brightness(0.68);
+}
+
+.skill-row > button[draggable="true"] {
+  cursor: grab;
+}
+
+.skill-remove-drop-target {
+  position: absolute;
+  z-index: 2;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1px solid rgba(255, 127, 145, 0.9);
+  border-radius: 7px;
+  background: rgba(65, 13, 31, 0.96);
+  box-shadow: 0 0 12px rgba(255, 88, 118, 0.5);
+  color: #ffe4ea;
+  cursor: copy;
+  transform: translateX(-50%);
+}
+
+.skill-remove-drop-target > span {
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.skill-remove-drop-target small {
+  font-size: 9px;
+  font-weight: 800;
 }
 
 @keyframes skill-slot-pulse {
@@ -2159,6 +2207,10 @@
 
 .skill-tree-overlay.is-open {
   display: grid;
+}
+
+.skill-tree-overlay.is-dragging {
+  pointer-events: none;
 }
 
 .skill-tree-backdrop {

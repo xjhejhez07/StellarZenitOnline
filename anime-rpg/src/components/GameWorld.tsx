@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } fro
 import { useFrame } from '@react-three/fiber'
 import * as THREE from 'three'
 import { DDSLoader } from 'three/addons/loaders/DDSLoader.js'
-import combatSkills, { type CombatSkill } from '../combatSkills'
+import combatSkills, { type CombatSkill, type SkillEffect } from '../combatSkills'
 import Player, { type PlayerCombatTarget } from './Player'
 import WorldChunks from '../world/World'
 import { terrainHeight } from '../world/terrain'
@@ -18,6 +18,19 @@ import stumpUrl from '../assets/realistic-tree-stump.glb?url'
 import bareStumpUrl from '../assets/mediterranean-stump-bare.glb?url'
 import flowersUrl from '../assets/field-flowers-varied.glb?url'
 import cliffUrl from '../assets/cliff-overhang.glb?url'
+import flameSlashUrl from '../assets/skill-effect/01_flame_slash.glb?url'
+import blazingEdgeUrl from '../assets/skill-effect/02_blazing_edge.glb?url'
+import windStepUrl from '../assets/skill-effect/03_wind_step.glb?url'
+import frostBurstUrl from '../assets/skill-effect/04_frost_burst.glb?url'
+
+const skillEffectUrls: Record<Exclude<SkillEffect, 'void-spiral'>, string> = {
+  'flame-slash': flameSlashUrl,
+  'blazing-edge': blazingEdgeUrl,
+  'wind-step': windStepUrl,
+  'frost-burst': frostBurstUrl,
+}
+
+Object.values(skillEffectUrls).forEach((url) => useGLTF.preload(url))
 
 interface GameWorldProps {
   onStatusChange: (status: PlayerStatus) => void
@@ -59,6 +72,436 @@ interface ActiveSkillCast {
   skillName: string
   phase: 'approaching' | 'casting'
   remaining: number
+}
+
+type SkillEffectInstance =
+  | {
+      id: number
+      effect: Exclude<SkillEffect, 'void-spiral'>
+      position: [number, number, number]
+    }
+  | {
+      id: number
+      effect: 'void-spiral'
+      position: [number, number, number]
+      target: THREE.Object3D
+      duration: number
+      sequence: number
+    }
+
+function SkillEffectBurst({
+  instance,
+  onFinish,
+  onImpact,
+}: {
+  instance: SkillEffectInstance
+  onFinish: (id: number) => void
+  onImpact: (sequence: number) => void
+}) {
+  if (instance.effect === 'void-spiral') {
+    return <VoidSpiralEffect instance={instance} onFinish={onFinish} onImpact={onImpact} />
+  }
+
+  return <GlbSkillEffectBurst instance={instance} onFinish={onFinish} />
+}
+
+function GlbSkillEffectBurst({
+  instance,
+  onFinish,
+}: {
+  instance: SkillEffectInstance & { effect: Exclude<SkillEffect, 'void-spiral'> }
+  onFinish: (id: number) => void
+}) {
+  const group = useRef<THREE.Group>(null)
+  const elapsed = useRef(0)
+  const { scene } = useGLTF(skillEffectUrls[instance.effect])
+  const model = useMemo(() => scene.clone(true), [scene])
+  const groundAligned = instance.effect === 'wind-step' || instance.effect === 'frost-burst'
+  const baseScale = instance.effect === 'wind-step' ? 1.65 : 1.35
+
+  useEffect(() => {
+    const timeout = window.setTimeout(() => onFinish(instance.id), 1000)
+    return () => window.clearTimeout(timeout)
+  }, [instance.id, onFinish])
+
+  useFrame((_, delta) => {
+    if (!group.current) return
+    elapsed.current += delta
+    const progress = Math.min(elapsed.current, 1)
+    const pulse = Math.sin(progress * Math.PI)
+    group.current.scale.setScalar(baseScale * (0.72 + pulse * 0.36))
+    if (groundAligned) group.current.rotation.y += delta * 0.8
+  })
+
+  return (
+    <group
+      ref={group}
+      position={[
+        instance.position[0],
+        instance.position[1] + (groundAligned ? 0.14 : 1.45),
+        instance.position[2],
+      ]}
+      rotation={groundAligned ? [-Math.PI / 2, 0, 0] : [0, 0, 0]}
+    >
+      <primitive object={model} />
+    </group>
+  )
+}
+
+function createHelixGeometry(radius: number, length: number, turns: number, phase: number) {
+  const points = Array.from({ length: 96 }, (_, index) => {
+    const progress = index / 95
+    const angle = progress * turns * Math.PI * 2 + phase
+    const taperedRadius = radius * (0.24 + progress * 0.76)
+    return new THREE.Vector3(
+      Math.cos(angle) * taperedRadius,
+      Math.sin(angle) * taperedRadius,
+      -progress * length,
+    )
+  })
+  return new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points), 160, 0.055, 7, false)
+}
+
+function createLightningGeometry(phase: number) {
+  const points = Array.from({ length: 19 }, (_, index) => {
+    const progress = index / 18
+    const angle = progress * 8 * Math.PI + phase
+    const radius = 0.34 + Math.sin(progress * 17 + phase) * 0.12
+    return new THREE.Vector3(
+      Math.cos(angle) * radius,
+      Math.sin(angle) * radius,
+      -progress * 3.5,
+    )
+  })
+  return new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points), 72, 0.018, 5, false)
+}
+
+const voidCoreVertexShader = `
+  varying vec3 vNormal;
+  varying vec3 vViewPosition;
+  varying vec3 vLocalPosition;
+
+  void main() {
+    vNormal = normalize(normalMatrix * normal);
+    vec4 viewPosition = modelViewMatrix * vec4(position, 1.0);
+    vViewPosition = -viewPosition.xyz;
+    vLocalPosition = position;
+    gl_Position = projectionMatrix * viewPosition;
+  }
+`
+
+const voidCoreFragmentShader = `
+  uniform float uTime;
+  varying vec3 vNormal;
+  varying vec3 vViewPosition;
+  varying vec3 vLocalPosition;
+
+  float hash31(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+  }
+
+  float noise3(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(mix(hash31(i), hash31(i + vec3(1.0, 0.0, 0.0)), f.x),
+          mix(hash31(i + vec3(0.0, 1.0, 0.0)), hash31(i + vec3(1.0, 1.0, 0.0)), f.x), f.y),
+      mix(mix(hash31(i + vec3(0.0, 0.0, 1.0)), hash31(i + vec3(1.0, 0.0, 1.0)), f.x),
+          mix(hash31(i + vec3(0.0, 1.0, 1.0)), hash31(i + vec3(1.0, 1.0, 1.0)), f.x), f.y),
+      f.z
+    );
+  }
+
+  float fbm(vec3 p) {
+    float value = 0.0;
+    float amplitude = 0.5;
+    for (int octave = 0; octave < 4; octave++) {
+      value += noise3(p) * amplitude;
+      p = p * 2.03 + vec3(7.1, 3.7, 5.3);
+      amplitude *= 0.5;
+    }
+    return value;
+  }
+
+  float voronoi(vec3 p) {
+    vec3 cell = floor(p);
+    vec3 local = fract(p);
+    float nearest = 1.0;
+    for (int z = -1; z <= 1; z++) {
+      for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+          vec3 offset = vec3(float(x), float(y), float(z));
+          vec3 feature = offset + vec3(hash31(cell + offset), hash31(cell + offset + 19.1), hash31(cell + offset + 43.7));
+          nearest = min(nearest, length(feature - local));
+        }
+      }
+    }
+    return nearest;
+  }
+
+  void main() {
+    vec3 normal = normalize(vNormal);
+    vec3 viewDirection = normalize(vViewPosition);
+    float fresnel = pow(1.0 - max(dot(normal, viewDirection), 0.0), 2.4);
+    vec3 flowPosition = vLocalPosition * 8.0 + vec3(0.0, 0.0, uTime * 1.8);
+    float turbulence = fbm(flowPosition);
+    float cells = voronoi(flowPosition * 0.72);
+    float crackle = smoothstep(0.34, 0.39, cells + turbulence * 0.16);
+    float radius = length(vLocalPosition);
+    float innerGlow = 1.0 - smoothstep(0.08, 0.43, radius);
+
+    vec3 color = mix(vec3(0.012, 0.004, 0.028), vec3(0.12, 0.012, 0.31), turbulence * 0.75);
+    color += vec3(0.34, 0.025, 0.8) * (fresnel * 0.9 + crackle * 0.42);
+    color += vec3(0.47, 0.12, 1.0) * innerGlow * (0.3 + turbulence * 0.5);
+
+    vec3 tangent = normalize(vec3(-normal.y, normal.x, 0.12));
+    float anisotropic = pow(max(dot(reflect(-viewDirection, normal), tangent), 0.0), 20.0);
+    color += vec3(0.64, 0.36, 1.0) * anisotropic * (0.55 + crackle * 0.8);
+    gl_FragColor = vec4(color, 1.0);
+  }
+`
+
+const voidRimVertexShader = `
+  varying vec3 vNormal;
+  varying vec3 vViewPosition;
+
+  void main() {
+    vNormal = normalize(normalMatrix * normal);
+    vec4 viewPosition = modelViewMatrix * vec4(position, 1.0);
+    vViewPosition = -viewPosition.xyz;
+    gl_Position = projectionMatrix * viewPosition;
+  }
+`
+
+const voidRimFragmentShader = `
+  varying vec3 vNormal;
+  varying vec3 vViewPosition;
+
+  void main() {
+    float fresnel = pow(1.0 - max(dot(normalize(vNormal), normalize(vViewPosition)), 0.0), 3.0);
+    float rim = smoothstep(0.18, 0.78, fresnel);
+    gl_FragColor = vec4(vec3(0.055, 0.008, 0.11), rim * 0.96);
+  }
+`
+
+const voidRibbonVertexShader = `
+  varying vec2 vUv;
+  varying vec3 vNormal;
+  varying vec3 vViewPosition;
+
+  void main() {
+    vUv = uv;
+    vNormal = normalize(normalMatrix * normal);
+    vec4 viewPosition = modelViewMatrix * vec4(position, 1.0);
+    vViewPosition = -viewPosition.xyz;
+    gl_Position = projectionMatrix * viewPosition;
+  }
+`
+
+const voidRibbonFragmentShader = `
+  uniform float uTime;
+  uniform vec3 uColor;
+  varying vec2 vUv;
+  varying vec3 vNormal;
+  varying vec3 vViewPosition;
+
+  float hash21(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+  }
+
+  float noise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+      mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+      f.y
+    );
+  }
+
+  void main() {
+    vec2 flowUv = vec2(vUv.x * 5.0 - uTime * 2.8, vUv.y * 8.0);
+    float turbulence = noise2(flowUv) * 0.65 + noise2(flowUv * 2.4) * 0.35;
+    float crackle = smoothstep(0.52, 0.82, turbulence);
+    float fresnel = pow(1.0 - max(dot(normalize(vNormal), normalize(vViewPosition)), 0.0), 1.7);
+    float specular = pow(max(dot(normalize(vNormal), normalize(vViewPosition)), 0.0), 12.0);
+    float alpha = 0.72 + crackle * 0.25 + fresnel * 0.18;
+    vec3 color = uColor * (0.55 + turbulence * 0.65) + vec3(0.48, 0.3, 1.0) * (fresnel * 0.55 + specular);
+    gl_FragColor = vec4(color, alpha);
+  }
+`
+
+function VoidSpiralEffect({
+  instance,
+  onFinish,
+  onImpact,
+}: {
+  instance: Extract<SkillEffectInstance, { effect: 'void-spiral' }>
+  onFinish: (id: number) => void
+  onImpact: (sequence: number) => void
+}) {
+  const group = useRef<THREE.Group>(null)
+  const flash = useRef<THREE.Mesh>(null)
+  const flashMaterial = useRef<THREE.MeshBasicMaterial>(null)
+  const impactFlash = useRef<THREE.Mesh>(null)
+  const impactFlashMaterial = useRef<THREE.MeshBasicMaterial>(null)
+  const outerRing = useRef<THREE.Mesh>(null)
+  const innerRing = useRef<THREE.Mesh>(null)
+  const firstRibbon = useRef<THREE.Mesh>(null)
+  const secondRibbon = useRef<THREE.Mesh>(null)
+  const elapsed = useRef(0)
+  const hasImpacted = useRef(false)
+  const startPosition = useMemo(() => new THREE.Vector3(...instance.position), [instance.position])
+  const targetPosition = useRef(new THREE.Vector3())
+  const trajectory = useRef(new THREE.Vector3())
+  const duration = Math.max(instance.duration ?? 0.45, 0.15)
+  const longHelixGeometry = useMemo(() => createHelixGeometry(0.46, 3.8, 3.6, 0), [])
+  const counterHelixGeometry = useMemo(() => createHelixGeometry(0.35, 3.2, 3.0, Math.PI), [])
+  const lightningGeometries = useMemo(
+    () => [0, Math.PI * 0.67, Math.PI * 1.34].map(createLightningGeometry),
+    [],
+  )
+  const coreMaterial = useMemo(() => new THREE.ShaderMaterial({
+    uniforms: { uTime: { value: 0 } },
+    vertexShader: voidCoreVertexShader,
+    fragmentShader: voidCoreFragmentShader,
+    toneMapped: false,
+  }), [])
+  const rimMaterial = useMemo(() => new THREE.ShaderMaterial({
+    vertexShader: voidRimVertexShader,
+    fragmentShader: voidRimFragmentShader,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+  }), [])
+  const ribbonMaterials = useMemo(() => [
+    new THREE.ShaderMaterial({
+      uniforms: { uTime: { value: 0 }, uColor: { value: new THREE.Color('#b323ff') } },
+      vertexShader: voidRibbonVertexShader,
+      fragmentShader: voidRibbonFragmentShader,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    }),
+    new THREE.ShaderMaterial({
+      uniforms: { uTime: { value: 0 }, uColor: { value: new THREE.Color('#4d28ff') } },
+      vertexShader: voidRibbonVertexShader,
+      fragmentShader: voidRibbonFragmentShader,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    }),
+  ], [])
+  const lightningMaterials = useMemo(
+    () => lightningGeometries.map((_, index) => new THREE.MeshBasicMaterial({
+      color: index === 1 ? '#f0d5ff' : '#b64cff',
+      toneMapped: false,
+    })),
+    [lightningGeometries],
+  )
+  const horizonMaterial = useMemo(() => new THREE.MeshBasicMaterial({
+    color: '#08030f',
+    toneMapped: false,
+  }), [])
+  const ringMaterial = useMemo(() => new THREE.MeshBasicMaterial({
+    color: '#bd54ff',
+    toneMapped: false,
+  }), [])
+  const tailMaterial = useMemo(() => new THREE.MeshBasicMaterial({
+    color: '#321052',
+    transparent: true,
+    opacity: 0.78,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+    toneMapped: false,
+  }), [])
+
+  useEffect(() => {
+    const timeout = window.setTimeout(() => onFinish(instance.id), duration * 1000 + 450)
+    return () => window.clearTimeout(timeout)
+  }, [duration, instance.id, onFinish])
+
+  useFrame((_, delta) => {
+    if (!group.current) return
+    elapsed.current += delta
+    const progress = THREE.MathUtils.clamp(elapsed.current / duration, 0, 1)
+    instance.target.getWorldPosition(targetPosition.current)
+    targetPosition.current.y += 1.55
+    trajectory.current.copy(targetPosition.current).sub(startPosition)
+    group.current.position.copy(startPosition).addScaledVector(trajectory.current, progress)
+    group.current.rotation.y = Math.atan2(trajectory.current.x, trajectory.current.z)
+    if (progress >= 1 && !hasImpacted.current) {
+      hasImpacted.current = true
+      onImpact(instance.sequence)
+    }
+    coreMaterial.uniforms.uTime.value = elapsed.current
+    ribbonMaterials.forEach((material) => {
+      material.uniforms.uTime.value = elapsed.current
+    })
+    if (flash.current) {
+      const flashStrength = Math.max(0, 1 - elapsed.current / 0.12)
+      flash.current.scale.setScalar(0.55 + flashStrength * 1.1)
+      if (flashMaterial.current) flashMaterial.current.opacity = flashStrength
+    }
+    if (impactFlash.current) {
+      const impactStrength = THREE.MathUtils.clamp((progress - 0.86) / 0.14, 0, 1)
+      impactFlash.current.scale.setScalar(0.2 + impactStrength * 1.8)
+      if (impactFlashMaterial.current) impactFlashMaterial.current.opacity = impactStrength
+    }
+    if (outerRing.current) outerRing.current.rotation.z = elapsed.current * 2.1
+    if (innerRing.current) innerRing.current.rotation.z = -elapsed.current * 1.6
+    if (firstRibbon.current) firstRibbon.current.rotation.z = elapsed.current * 2.8
+    if (secondRibbon.current) secondRibbon.current.rotation.z = -elapsed.current * 2.2
+  })
+
+  return (
+    <group ref={group} position={instance.position} scale={1.45}>
+      <mesh ref={flash} position={[0, 0, 0.18]}>
+        <sphereGeometry args={[0.32, 16, 12]} />
+        <meshBasicMaterial ref={flashMaterial} color="#f2dcff" transparent opacity={1} depthWrite={false} toneMapped={false} />
+      </mesh>
+      <mesh>
+        <sphereGeometry args={[0.44, 32, 24]} />
+        <primitive object={coreMaterial} attach="material" />
+      </mesh>
+      <mesh scale={1.38}>
+        <sphereGeometry args={[0.44, 32, 24]} />
+        <primitive object={rimMaterial} attach="material" />
+      </mesh>
+      <mesh ref={impactFlash}>
+        <sphereGeometry args={[0.52, 16, 12]} />
+        <meshBasicMaterial ref={impactFlashMaterial} color="#d59aff" transparent opacity={0} depthWrite={false} toneMapped={false} />
+      </mesh>
+      <mesh position={[0, 0, -1.65]} rotation={[-Math.PI / 2, 0, 0]}>
+        <coneGeometry args={[0.78, 3.3, 20, 1, true]} />
+        <primitive object={tailMaterial} attach="material" />
+      </mesh>
+      <mesh ref={firstRibbon} geometry={longHelixGeometry} material={ribbonMaterials[0]} />
+      <mesh ref={secondRibbon} geometry={counterHelixGeometry} material={ribbonMaterials[1]} />
+      {lightningGeometries.map((geometry, index) => (
+        <mesh key={index} geometry={geometry} material={lightningMaterials[index]} />
+      ))}
+      <mesh ref={outerRing}>
+        <torusGeometry args={[0.62, 0.035, 8, 48]} />
+        <primitive object={ringMaterial} attach="material" />
+      </mesh>
+      <mesh ref={innerRing} scale={0.78}>
+        <torusGeometry args={[0.62, 0.025, 8, 48]} />
+        <primitive object={ringMaterial} attach="material" />
+      </mesh>
+      <mesh position={[0, 0, 0.25]} scale={0.7}>
+        <sphereGeometry args={[0.44, 24, 18]} />
+        <primitive object={horizonMaterial} attach="material" />
+      </mesh>
+    </group>
+  )
 }
 
 function FloatingDamageNumber({
@@ -154,10 +597,12 @@ function MushroomWarriors({
     Object.fromEntries(monsters.map((monster) => [monster.id, monster.health])),
   )
   const [hoveredId, setHoveredId] = useState<string | null>(null)
+  const [skillEffects, setSkillEffects] = useState<SkillEffectInstance[]>([])
   const models = useRef<(THREE.Group | null)[]>([])
   const bodies = useRef<(THREE.Group | null)[]>([])
   const nextAttackAt = useRef(monsters.map(() => 0))
   const handledCombatSequence = useRef<number | null>(null)
+  const skillEffectSequence = useRef(0)
   const activeCast = useRef<ActiveSkillCast | null>(null)
   const areaAimModel = useRef(new THREE.Group())
   const wanderers = useRef(monsters.map((monster, index) => ({
@@ -169,6 +614,69 @@ function MushroomWarriors({
     gait: 0,
     aggro: false,
   })))
+  const addSkillEffect = useCallback((skill: CombatSkill, position: [number, number, number]) => {
+    skillEffectSequence.current += 1
+    setSkillEffects((current) => [
+      ...current,
+      { id: skillEffectSequence.current, effect: skill.effect, position },
+    ])
+  }, [])
+  const addVoidSpiralEffect = useCallback((
+    position: [number, number, number],
+    target: THREE.Object3D,
+    duration: number,
+    sequence: number,
+  ) => {
+    skillEffectSequence.current += 1
+    setSkillEffects((current) => [
+      ...current,
+      { id: skillEffectSequence.current, effect: 'void-spiral', position, target, duration, sequence },
+    ])
+  }, [])
+  const removeSkillEffect = useCallback((id: number) => {
+    setSkillEffects((current) => current.filter((effect) => effect.id !== id))
+  }, [])
+  const resolveVoidSpiralHit = useCallback((sequence: number) => {
+    const action = activeCast.current
+    if (!action || action.sequence !== sequence || action.skillName !== 'Void Spiral' || action.targetId === null) return
+
+    const monsterIndex = monsters.findIndex((monster) => monster.id === action.targetId)
+    const monster = monsters[monsterIndex]
+    const targetModel = models.current[monsterIndex]
+    const playerModel = player.current
+    if (
+      !monster
+      || !targetModel
+      || !playerModel
+      || selectedMonsterId !== action.targetId
+      || (monsterHealth.current[action.targetId] ?? 0) <= 0
+    ) {
+      activeCast.current = null
+      combatTargetRef.current = null
+      onCastingChange(null)
+      return
+    }
+
+    const distance = Math.hypot(
+      targetModel.position.x - playerModel.position.x,
+      targetModel.position.z - playerModel.position.z,
+    )
+    if (distance <= action.skill.range) {
+      const health = Math.max(0, (monsterHealth.current[monster.id] ?? monster.health) - action.skill.damage)
+      monsterHealth.current[monster.id] = health
+      targetModel.visible = health > 0
+      onDamageNumber(action.skill.damage, 'dealt', [
+        targetModel.position.x,
+        targetModel.position.y + 3.2,
+        targetModel.position.z,
+      ])
+      onMonsterSelect(health > 0 ? { ...monster, health } : null)
+    }
+
+    activeCast.current = null
+    combatTargetRef.current = null
+    onCastingChange(null)
+  }, [combatTargetRef, monsters, onCastingChange, onDamageNumber, onMonsterSelect, player, selectedMonsterId])
 
   const normalizedModel = useMemo(() => {
     const clone = scene.clone(true)
@@ -222,13 +730,16 @@ function MushroomWarriors({
     if (!combatCommand || handledCombatSequence.current === combatCommand.sequence) return
     handledCombatSequence.current = combatCommand.sequence
 
-    const skill = combatSkills.find((item) => item.sprite === combatCommand.skill)
-    if (!skill) {
+    const ability = combatSkills.find((item) => item.sprite === combatCommand.skill)
+    if (!ability) {
       activeCast.current = null
       combatTargetRef.current = null
       onCastingChange(null)
       return
     }
+    const skill: CombatSkill = combatCommand.skillName === 'Void Spiral'
+      ? { ...ability, style: 'ranged', range: 10, castTime: 0.75 }
+      : ability
 
     if (skill.targeting === 'area') {
       const targetPosition = combatCommand.targetPosition
@@ -245,6 +756,7 @@ function MushroomWarriors({
       }
       onCastingChange({
         sequence: combatCommand.sequence,
+        skill: combatCommand.skill,
         skillName: combatCommand.skillName,
         duration: skill.castTime,
       })
@@ -278,13 +790,21 @@ function MushroomWarriors({
       remaining: skill.style === 'melee' ? 0 : skill.castTime,
     }
     onCastingChange(skill.style === 'ranged'
-      ? { sequence: combatCommand.sequence, skillName: combatCommand.skillName, duration: skill.castTime }
+      ? { sequence: combatCommand.sequence, skill: combatCommand.skill, skillName: combatCommand.skillName, duration: skill.castTime }
       : null)
     combatTargetRef.current = {
       model,
       approachRange: skill.style === 'melee' ? skill.range : null,
       castSequence: skill.style === 'melee' ? null : combatCommand.sequence,
       castDuration: skill.castTime,
+    }
+    if (combatCommand.skillName === 'Void Spiral' && skill.style === 'ranged' && playerModel) {
+      addVoidSpiralEffect(
+        [playerModel.position.x, playerModel.position.y + 1.55, playerModel.position.z],
+        model,
+        skill.castTime,
+        combatCommand.sequence,
+      )
     }
 
     const wanderer = wanderers.current[monsterIndex]
@@ -295,7 +815,7 @@ function MushroomWarriors({
       wanderer.targetZ = playerModel.position.z
     }
 
-  }, [areaAimModel, combatCommand, combatTargetRef, monsters, onCastingChange, player, selectedMonsterId])
+  }, [addVoidSpiralEffect, areaAimModel, combatCommand, combatTargetRef, monsters, onCastingChange, player, selectedMonsterId])
 
   useFrame(({ clock }, delta) => {
     const time = clock.elapsedTime
@@ -427,6 +947,14 @@ function MushroomWarriors({
       if (distance <= action.skill.range) {
         action.phase = 'casting'
         action.remaining = action.skill.castTime
+        if (action.skillName === 'Void Spiral') {
+          addVoidSpiralEffect(
+            [playerModel.position.x, playerModel.position.y + 1.55, playerModel.position.z],
+            targetModel,
+            action.skill.castTime,
+            action.sequence,
+          )
+        }
         combatTargetRef.current = {
           model: targetModel,
           approachRange: null,
@@ -435,6 +963,7 @@ function MushroomWarriors({
         }
         onCastingChange({
           sequence: action.sequence,
+          skill: action.skill.sprite,
           skillName: action.skillName,
           duration: action.skill.castTime,
         })
@@ -442,11 +971,13 @@ function MushroomWarriors({
       return
     }
 
+    if (action.skillName === 'Void Spiral') return
     action.remaining -= frameDelta
     if (action.remaining > 0) return
 
     if (action.skill.targeting === 'area' && action.targetPosition && distance <= action.skill.range) {
       const [targetX, targetZ] = action.targetPosition
+      addSkillEffect(action.skill, [targetX, terrainHeight(targetX, targetZ), targetZ])
       monsters.forEach((targetMonster, index) => {
         const monsterModel = models.current[index]
         if (!monsterModel || (monsterHealth.current[targetMonster.id] ?? 0) <= 0) return
@@ -472,6 +1003,13 @@ function MushroomWarriors({
         }
       })
     } else if (action.targetId !== null && monster && distance <= action.skill.range) {
+      if (action.skillName !== 'Void Spiral') {
+        addSkillEffect(action.skill, [
+          targetModel.position.x,
+          targetModel.position.y,
+          targetModel.position.z,
+        ])
+      }
       const health = Math.max(0, (monsterHealth.current[monster.id] ?? monster.health) - action.skill.damage)
       monsterHealth.current[monster.id] = health
       targetModel.visible = health > 0
@@ -531,6 +1069,14 @@ function MushroomWarriors({
             )}
           </group>
         </group>
+      ))}
+      {skillEffects.map((instance) => (
+        <SkillEffectBurst
+          key={instance.id}
+          instance={instance}
+          onFinish={removeSkillEffect}
+          onImpact={resolveVoidSpiralHit}
+        />
       ))}
     </group>
   )
